@@ -1,0 +1,10 @@
+# Workdir tooling and artefacts — NOT part of the entry.
+# Only main.ts, POST.json, README.md, PROMPT.md, game.html and LICENSE
+# (written by kit init) are committed.
+video/
+assets/
+out/
+get-codes.mjs
+kit.zip
+post-x-the-agent-builds-a-game-from-20261201-0800-kit/
+BUILD-NOTES.md

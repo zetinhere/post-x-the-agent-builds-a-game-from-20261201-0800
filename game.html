@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORBIT FLIP — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #050510; height: 100%; overflow: hidden; }
+  canvas { display: block; margin: 0 auto; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="1920"></canvas>
+<script>
+'use strict';
+// ORBIT FLIP — a tiny browser game built from one prompt.
+// Flip gravity, dodge the spikes, grab the stars. 3 lives, speed ramps.
+// Play: Space / click / tap flips gravity. R restarts. P pauses.
+// ?demo=1 autopilot plays itself. ?t=<seconds> renders that exact frame.
+// ?seed=<n> replays the same run with a different shuffle.
+
+const W = 1080, H = 1920;
+const FLOOR_Y = 1680, CEIL_Y = 240;      // track surfaces
+const ORB_X = 300, ORB_R = 40;
+const GRAV = 4200;                        // px/s^2
+const SEG = 460;                          // px between obstacle segments
+const BASE_SPEED = 420, MAX_SPEED = 940;  // px/s, ramps with score
+
+// --- seeded rng (mulberry32) ---------------------------------------------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hashInt(n, seed) {
+  let h = (n * 374761393 + seed * 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+// --- level: pure function of segment index --------------------------------
+// Segment kinds: 0 empty, 1 spike floor, 2 spike ceiling, 3 spike both
+// (staggered), 4 star floor, 5 star ceiling, 6 star mid-air, 7 star+spike.
+function segmentAt(i, seed) {
+  if (i < 2) return { kind: 0 };
+  const r = mulberry32(hashInt(i, seed));
+  const roll = r();
+  let kind;
+  if (roll < 0.16) kind = 0;
+  else if (roll < 0.34) kind = 1;
+  else if (roll < 0.52) kind = 2;
+  else if (roll < 0.60) kind = 3;
+  else if (roll < 0.72) kind = 4;
+  else if (roll < 0.84) kind = 5;
+  else if (roll < 0.92) kind = 6;
+  else kind = 7;
+  // never two "both" segments in a row — keep it fair
+  if (kind === 3) {
+    const prev = segmentAt(i - 1, seed).kind;
+    if (prev === 3 || prev === 7) kind = 1;
+  }
+  return { kind, jitter: (r() - 0.5) * 60 };
+}
+function obstaclesInRange(x0, x1, seed) {
+  const out = [];
+  const i0 = Math.max(0, Math.floor(x0 / SEG)), i1 = Math.floor(x1 / SEG);
+  for (let i = i0; i <= i1; i++) {
+    const s = segmentAt(i, seed);
+    const cx = i * SEG + SEG / 2 + (s.jitter || 0);
+    if (cx < x0 - 120 || cx > x1 + 120) continue;
+    const push = (o) => out.push(o);
+    if (s.kind === 1) push({ type: 'spike', x: cx, surf: 'floor' });
+    else if (s.kind === 2) push({ type: 'spike', x: cx, surf: 'ceil' });
+    else if (s.kind === 3) {
+      push({ type: 'spike', x: cx - 90, surf: 'floor' });
+      push({ type: 'spike', x: cx + 90, surf: 'ceil' });
+    } else if (s.kind === 4) push({ type: 'star', x: cx, y: FLOOR_Y - 90 });
+    else if (s.kind === 5) push({ type: 'star', x: cx, y: CEIL_Y + 90 });
+    else if (s.kind === 6) push({ type: 'star', x: cx, y: (FLOOR_Y + CEIL_Y) / 2 });
+    else if (s.kind === 7) {
+      push({ type: 'spike', x: cx - 110, surf: 'floor' });
+      push({ type: 'star', x: cx + 110, y: CEIL_Y + 90 });
+    }
+  }
+  return out;
+}
+
+// --- state -----------------------------------------------------------------
+function freshState(seed) {
+  return {
+    seed, t: 0, dist: 0, score: 0, stars: 0, lives: 3,
+    y: FLOOR_Y - ORB_R, vy: 0, grav: 1, attached: 'floor',
+    invuln: 0, over: false, overAt: 0, flips: 0, paused: false,
+    collected: {}, clearedUntil: -1, restartAt: -1,
+  };
+}
+function speedOf(s) { return Math.min(MAX_SPEED, BASE_SPEED + s.score * 1.6); }
+
+function circleHitsSpike(s, o) {
+  const w = 104, h = 132;
+  const rx = o.x - w / 2, ry = o.surf === 'floor' ? FLOOR_Y - h : CEIL_Y;
+  const nx = Math.max(rx, Math.min(ORB_X, rx + w));
+  const ny = Math.max(ry, Math.min(s.y, ry + h));
+  const dx = ORB_X - nx, dy = s.y - ny;
+  return dx * dx + dy * dy < (ORB_R - 6) * (ORB_R - 6);
+}
+
+function step(s, dt) {
+  if (s.over) return;
+  s.t += dt;
+  const v = speedOf(s);
+  s.dist += v * dt;
+  s.score = Math.floor(s.dist / 40) + s.stars * 25;
+  if (s.invuln > 0) s.invuln -= dt;
+
+  // gravity + surfaces
+  s.vy += GRAV * s.grav * dt;
+  s.y += s.vy * dt;
+  const floorRest = FLOOR_Y - ORB_R, ceilRest = CEIL_Y + ORB_R;
+  if (s.grav > 0 && s.y >= floorRest) { s.y = floorRest; s.vy = 0; s.attached = 'floor'; }
+  else if (s.grav < 0 && s.y <= ceilRest) { s.y = ceilRest; s.vy = 0; s.attached = 'ceil'; }
+  else if (s.vy === 0 && ((s.grav > 0 && s.y < floorRest - 1) || (s.grav < 0 && s.y > ceilRest + 1))) {
+    s.attached = 'air';
+  } else if (Math.abs(s.vy) > 1) s.attached = 'air';
+
+  // obstacles around the orb
+  const obs = obstaclesInRange(s.dist - 200, s.dist + ORB_X + 700, s.seed);
+  for (const o of obs) {
+    const sx = o.x - s.dist + ORB_X; // screen x
+    if (o.type === 'star') {
+      const key = o.x + ':' + o.y;
+      if (!s.collected[key]) {
+        const dx = sx - ORB_X, dy = o.y - s.y;
+        if (dx * dx + dy * dy < 78 * 78) { s.collected[key] = 1; s.stars++; }
+      }
+    } else if (o.type === 'spike' && o.x > s.clearedUntil) {
+      if (sx > ORB_X - 140 && sx < ORB_X + 140 && s.invuln <= 0 && circleHitsSpike(s, o)) {
+        s.lives--;
+        s.invuln = 1.6;
+        s.clearedUntil = o.x + 500;
+        if (s.lives <= 0) { s.over = true; s.overAt = s.t; }
+      }
+    }
+  }
+  if (s.over && s.t - s.overAt > 1.4 && s.autoRestart) {
+    const keep = { seed: s.seed, autoRestart: s.autoRestart };
+    const ns = freshState(keep.seed); ns.autoRestart = true; ns.t = s.t; ns.dist = s.dist;
+    Object.assign(s, ns, { t: s.t });
+  }
+}
+
+function flip(s) {
+  if (s.over || s.paused) return;
+  if (s.attached === 'air') return;
+  s.grav *= -1;
+  s.vy = -s.grav * 700;
+  s.attached = 'air';
+  s.flips++;
+}
+
+// --- autopilot: flip when a spike sits on the surface we're riding ---------
+function autopilot(s) {
+  if (s.over || s.attached === 'air') return;
+  const ahead = obstaclesInRange(s.dist + ORB_X - 60, s.dist + ORB_X + 560, s.seed)
+    .filter((o) => o.type === 'spike');
+  for (const o of ahead) {
+    const sx = o.x - s.dist + ORB_X;
+    const onMySurface = (s.attached === 'floor' && o.surf === 'floor') ||
+      (s.attached === 'ceil' && o.surf === 'ceil');
+    if (onMySurface && sx > ORB_X - 40 && sx < ORB_X + 520) { flip(s); return; }
+  }
+}
+
+// --- rendering ---------------------------------------------------------------
+const BG_STARS = (() => {
+  const r = mulberry32(99);
+  const arr = [];
+  for (let i = 0; i < 130; i++) arr.push({ x: r() * W, y: r() * H, r: 1 + r() * 2.2, tw: r() * 6.28 });
+  return arr;
+})();
+const NEB = (() => {
+  const r = mulberry32(7);
+  const arr = [];
+  for (let i = 0; i < 7; i++) arr.push({ x: r() * W, y: r() * H, rad: 260 + r() * 320, hue: r() });
+  return arr;
+})();
+
+function drawSpike(ctx, sx, surf) {
+  const w = 104, h = 132;
+  const top = surf === 'floor' ? FLOOR_Y - h : CEIL_Y;
+  const grad = ctx.createLinearGradient(0, top, 0, top + h);
+  grad.addColorStop(0, '#ff2e88'); grad.addColorStop(1, '#ff7a3d');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  if (surf === 'floor') {
+    ctx.moveTo(sx - w / 2, FLOOR_Y); ctx.lineTo(sx, FLOOR_Y - h); ctx.lineTo(sx + w / 2, FLOOR_Y);
+  } else {
+    ctx.moveTo(sx - w / 2, CEIL_Y); ctx.lineTo(sx, CEIL_Y + h); ctx.lineTo(sx + w / 2, CEIL_Y);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 3; ctx.stroke();
+}
+
+function render(ctx, s) {
+  // background
+  ctx.fillStyle = '#050510'; ctx.fillRect(0, 0, W, H);
+  for (const n of NEB) {
+    const g = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.rad);
+    const col = n.hue > 0.5 ? '196,28,131' : '40,120,255';
+    g.addColorStop(0, 'rgba(' + col + ',0.20)'); g.addColorStop(1, 'rgba(' + col + ',0)');
+    ctx.fillStyle = g; ctx.fillRect(n.x - n.rad, n.y - n.rad, n.rad * 2, n.rad * 2);
+  }
+  for (const st of BG_STARS) {
+    const a = 0.35 + 0.4 * Math.abs(Math.sin(s.t * 1.4 + st.tw));
+    ctx.fillStyle = 'rgba(255,255,255,' + a.toFixed(2) + ')';
+    ctx.beginPath(); ctx.arc((st.x - s.dist * 0.12) % W < 0 ? (st.x - s.dist * 0.12) % W + W : (st.x - s.dist * 0.12) % W, st.y, st.r, 0, 6.29); ctx.fill();
+  }
+
+  // tracks
+  ctx.fillStyle = '#101a33';
+  ctx.fillRect(0, FLOOR_Y, W, H - FLOOR_Y);
+  ctx.fillRect(0, 0, W, CEIL_Y);
+  ctx.fillStyle = '#37f4ff'; ctx.fillRect(0, FLOOR_Y - 4, W, 4);
+  ctx.fillStyle = '#ff2e88'; ctx.fillRect(0, CEIL_Y, W, 4);
+  // track chevrons scrolling
+  ctx.fillStyle = 'rgba(255,255,255,0.14)';
+  const off = s.dist % 120;
+  for (let x = -off; x < W; x += 120) {
+    ctx.beginPath(); ctx.moveTo(x, FLOOR_Y + 42); ctx.lineTo(x + 26, FLOOR_Y + 66); ctx.lineTo(x, FLOOR_Y + 90); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x, CEIL_Y - 42); ctx.lineTo(x + 26, CEIL_Y - 66); ctx.lineTo(x, CEIL_Y - 90); ctx.closePath(); ctx.fill();
+  }
+
+  // obstacles + stars
+  const obs = obstaclesInRange(s.dist - 200, s.dist + W + 200, s.seed);
+  for (const o of obs) {
+    const sx = o.x - s.dist + ORB_X;
+    if (o.type === 'spike') drawSpike(ctx, sx, o.surf);
+    else {
+      const key = o.x + ':' + o.y;
+      if (s.collected[key]) continue;
+      const pulse = 1 + 0.12 * Math.sin(s.t * 5 + o.x);
+      ctx.save(); ctx.translate(sx, o.y); ctx.scale(pulse, pulse);
+      ctx.fillStyle = '#ffd94a';
+      ctx.beginPath();
+      for (let k = 0; k < 8; k++) {
+        const ang = (k * Math.PI) / 4 - Math.PI / 2;
+        const rad = k % 2 === 0 ? 34 : 14;
+        ctx.lineTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // orb
+  const blink = s.invuln > 0 && Math.floor(s.t * 12) % 2 === 0;
+  if (!blink) {
+    const g = ctx.createRadialGradient(ORB_X - 12, s.y - 14, 4, ORB_X, s.y, ORB_R + 18);
+    g.addColorStop(0, '#b8fffb'); g.addColorStop(0.45, '#37f4ff'); g.addColorStop(1, 'rgba(55,244,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(ORB_X, s.y, ORB_R + 18, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#0b1026';
+    ctx.beginPath(); ctx.arc(ORB_X, s.y, ORB_R, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = '#37f4ff'; ctx.lineWidth = 6; ctx.stroke();
+    // eyes look toward travel
+    ctx.fillStyle = '#eafcff';
+    ctx.beginPath(); ctx.arc(ORB_X + 10, s.y - 8, 8, 0, 6.29); ctx.fill();
+    ctx.beginPath(); ctx.arc(ORB_X + 10, s.y + 12, 8, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#050510';
+    ctx.beginPath(); ctx.arc(ORB_X + 13, s.y - 8, 4, 0, 6.29); ctx.fill();
+    ctx.beginPath(); ctx.arc(ORB_X + 13, s.y + 12, 4, 0, 6.29); ctx.fill();
+  }
+
+  // HUD — title + score ride on the top track band
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(234,252,255,0.85)';
+  ctx.font = '700 44px "DejaVu Sans", sans-serif';
+  ctx.fillText('ORBIT FLIP', W / 2, 72);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 96px "DejaVu Sans", sans-serif';
+  ctx.fillText(String(s.score), W / 2, 186);
+  // lives (hearts) top right
+  for (let i = 0; i < 3; i++) {
+    const hx = W - 70 - i * 72, hy = 66;
+    ctx.fillStyle = i < s.lives ? '#ff2e88' : 'rgba(255,255,255,0.18)';
+    ctx.beginPath();
+    ctx.moveTo(hx, hy + 16);
+    ctx.bezierCurveTo(hx - 26, hy - 8, hx - 44, hy + 14, hx, hy + 34);
+    ctx.bezierCurveTo(hx + 44, hy + 14, hx + 26, hy - 8, hx, hy + 16);
+    ctx.fill();
+  }
+  // speed bar bottom
+  const sp = (speedOf(s) - BASE_SPEED) / (MAX_SPEED - BASE_SPEED);
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  ctx.fillRect(70, H - 92, W - 140, 10);
+  ctx.fillStyle = '#ffd94a';
+  ctx.fillRect(70, H - 92, (W - 140) * sp, 10);
+  ctx.fillStyle = 'rgba(234,252,255,0.85)';
+  ctx.font = '700 34px "DejaVu Sans", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('SPEED', 70, H - 112);
+  ctx.textAlign = 'right';
+  ctx.fillText('STARS ' + s.stars, W - 70, H - 112);
+  ctx.textAlign = 'center';
+  ctx.font = '400 32px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = 'rgba(234,252,255,0.6)';
+  if (!s.demoHintHidden) ctx.fillText('SPACE / TAP to flip gravity  ·  R restart', W / 2, H - 150);
+
+  if (s.over) {
+    ctx.fillStyle = 'rgba(5,5,16,0.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ff2e88'; ctx.font = '700 130px "DejaVu Sans", sans-serif';
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 40);
+    ctx.fillStyle = '#ffffff'; ctx.font = '700 84px "DejaVu Sans", sans-serif';
+    ctx.fillText('SCORE ' + s.score, W / 2, H / 2 + 80);
+    ctx.fillStyle = 'rgba(234,252,255,0.8)'; ctx.font = '400 40px "DejaVu Sans", sans-serif';
+    ctx.fillText('press R to fly again', W / 2, H / 2 + 160);
+  }
+  if (s.paused) {
+    ctx.fillStyle = 'rgba(5,5,16,0.6)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff'; ctx.font = '700 110px "DejaVu Sans", sans-serif';
+    ctx.fillText('PAUSED', W / 2, H / 2);
+  }
+}
+
+// --- boot --------------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const seed = parseInt(params.get('seed') || '20261201', 10);
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let state = freshState(seed);
+state.autoRestart = params.get('demo') === '1';
+const DEMO = params.get('demo') === '1';
+
+if (params.has('t')) {
+  // deterministic single frame at t seconds
+  const target = parseFloat(params.get('t'));
+  state.autoRestart = true;
+  const dt = 1 / 120;
+  let sim = 0;
+  while (sim < target) {
+    if (DEMO || true) autopilot(state);
+    step(state, dt);
+    sim += dt;
+  }
+  state.demoHintHidden = true;
+  render(ctx, state);
+  document.title = 'SCORE:' + state.score + ' LIVES:' + state.lives + ' OVER:' + state.over + ' STARS:' + state.stars + ' FLIPS:' + state.flips;
+} else {
+  state.demoHintHidden = DEMO;
+  addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flip(state); }
+    else if (e.code === 'KeyR') { const a = state.autoRestart; state = freshState(seed); state.autoRestart = a; state.demoHintHidden = DEMO; }
+    else if (e.code === 'KeyP') state.paused = !state.paused;
+  });
+  addEventListener('pointerdown', () => flip(state));
+  let last = performance.now();
+  (function loop(now) {
+    requestAnimationFrame(loop);
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (!state.paused) {
+      if (DEMO) autopilot(state);
+      // fixed-step for determinism
+      let acc = dt;
+      while (acc > 0) { const h = Math.min(acc, 1 / 120); step(state, h); acc -= h; }
+    }
+    render(ctx, state);
+  })(last);
+}
+</script>
+</body>
+</html>
